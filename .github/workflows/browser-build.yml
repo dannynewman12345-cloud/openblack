@@ -1,0 +1,97 @@
+# Experimental compilation only. Does not bundle the original game data.
+name: OpenBlack browser build
+on:
+  push:
+    branches: [browser-build]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  wasm:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    steps:
+      - name: Checkout the OpenBlack 0.1.0 release
+        uses: actions/checkout@v4
+        with:
+          repository: openblack/openblack
+          ref: f393be3de149c7b38c3047ed9adec4e53efc85dd
+          submodules: recursive
+          persist-credentials: false
+      - name: Install build tools
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y cmake ninja-build pkg-config autoconf automake libtool libgl1-mesa-dev libglu1-mesa-dev libx11-dev libxext-dev libxrandr-dev
+      - name: Configure C++ WebAssembly toolchain
+        shell: bash
+        run: |
+          git clone --depth 1 --branch 3.1.64 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
+          "$RUNNER_TEMP/emsdk/emsdk" install 3.1.64
+          "$RUNNER_TEMP/emsdk/emsdk" activate 3.1.64
+      - name: Apply experimental pthread and WebGL build flags
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Upstream issue #638: libraries and final program must agree on pthreads.
+          mkdir -p browser-triplets
+          triplet=$(find vcpkg/triplets -name wasm32-emscripten.cmake -print -quit)
+          test -n "$triplet"
+          cp "$triplet" browser-triplets/wasm32-emscripten.cmake
+          printf '\nset(VCPKG_C_FLAGS "-pthread")\nset(VCPKG_CXX_FLAGS "-pthread -fexceptions")\nset(VCPKG_LINKER_FLAGS "-pthread")\n' >> browser-triplets/wasm32-emscripten.cmake
+          python3 - <<'PY'
+          from pathlib import Path
+          p = Path('src/CMakeLists.txt')
+          src = p.read_text()
+          old = '-s USE_SDL=2 -s FULL_ES3=1 -s GL_ASSERTIONS=1 -s USE_WEBGL2=1 -s TOTAL_MEMORY=128MB -fexceptions --emrun'
+          new = '-pthread -sPTHREAD_POOL_SIZE=4 -sUSE_SDL=2 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -sINITIAL_MEMORY=268435456 -sALLOW_MEMORY_GROWTH=1 -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=FS,callMain -sINVOKE_RUN=0 -fexceptions'
+          assert old in src, 'Expected 0.1.0 link flag block not found'
+          p.write_text(src.replace(old, new))
+          PY
+      - name: Configure dependencies
+        shell: bash
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          export EMSDK="$RUNNER_TEMP/emsdk/upstream/emscripten"
+          unset VCPKG_ROOT
+          ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
+          cmake --preset emscripten-vcpkg -DVCPKG_OVERLAY_TRIPLETS="$PWD/browser-triplets" -DCMAKE_C_FLAGS=-pthread -DCMAKE_CXX_FLAGS="-pthread -fexceptions" -DOPENBLACK_WARNINGS_AS_ERRORS=OFF
+      - name: Compile OpenBlack release target
+        shell: bash
+        run: |
+          source "$RUNNER_TEMP/emsdk/emsdk_env.sh"
+          export EMSDK="$RUNNER_TEMP/emsdk/upstream/emscripten"
+          unset VCPKG_ROOT
+          cmake --build --preset emscripten-vcpkg-release --target openblack --parallel 2
+      - name: Collect browser artifacts and source changes
+        shell: bash
+        run: |
+          set -euo pipefail
+          output=$(find cmake-build-presets/emscripten-vcpkg/bin -name openblack.html -print -quit)
+          test -n "$output"
+          dir=$(dirname "$output")
+          test -s "$dir/openblack.wasm"
+          test -s "$dir/openblack.js"
+          mkdir -p browser-output browser-source
+          cp -a "$dir/." browser-output/
+          cp -a license browser-output/LICENSE
+          git diff > browser-source/browser-build.patch
+          cp browser-triplets/wasm32-emscripten.cmake browser-source/
+          git rev-parse HEAD > browser-source/upstream-commit.txt
+          printf 'Experimental build only; requires user-supplied original Audio, Data and Scripts. The HTML has automatic main invocation disabled for a future file-import launcher. Safari compatibility has not been tested.\n' > browser-output/README.txt
+      - name: Upload compiled browser files
+        uses: actions/upload-artifact@v4
+        with:
+          name: openblack-wasm-experimental
+          path: |
+            browser-output/
+            browser-source/
+          if-no-files-found: error
+      - name: Upload diagnostics on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: wasm-build-diagnostics
+          path: |
+            vcpkg/buildtrees/*/*.log
+            cmake-build-presets/emscripten-vcpkg/CMakeFiles/CMakeConfigureLog.yaml
+          if-no-files-found: ignore
