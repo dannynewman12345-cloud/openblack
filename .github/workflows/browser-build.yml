@@ -6,6 +6,7 @@ on:
   workflow_dispatch:
 permissions:
   contents: read
+  actions: read
 jobs:
   wasm:
     runs-on: ubuntu-24.04
@@ -66,6 +67,10 @@ jobs:
           edit('src/CMakeLists.txt', '          OpenAL::OpenAL', '          -lopenal')
           edit('src/CMakeLists.txt', 'target_sources(\n  openblack_lib', 'target_include_directories(openblack_lib PRIVATE $<TARGET_PROPERTY:OpenAL::OpenAL,INTERFACE_INCLUDE_DIRECTORIES>)\ntarget_sources(\n  openblack_lib')
           edit('src/Audio/AudioPlayer.cpp', '\tSetupLogging();', '\t// Browser audio does not support OpenAL Soft logging.')
+          # No initial window event is guaranteed in a browser or a headless test.
+          edit('src/EngineConfig.h', 'bool running {false};', 'bool running {true};')
+          edit('src/Windowing/Sdl2WindowingSystem.cpp','SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | extraFlags','SDL_WINDOW_RESIZABLE | extraFlags')
+          edit('src/Game.cpp', 'auto soundName = std::filesystem::path(audioHeaders[0].name.data());', 'if (audioHeaders.empty()) return;\n\t\t    auto soundName = std::filesystem::path(audioHeaders[0].name.data());')
           PY
       - uses: actions/cache/restore@v4
         id: deps
@@ -121,6 +126,87 @@ jobs:
             browser-output/
             browser-source/
           if-no-files-found: error
+      - name: Fetch pinned synthetic test inputs from OpenBlack CI
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          # Project-generated test/mock only. Refuse an unexpected archive.
+          gh api repos/openblack/openblack/actions/artifacts/13099843469/zip > mock.zip
+          echo 'f741b9b60bc3e278075b602c91bf3a39c72c1e51100f4dde27a4b2d4c25ac6ad  mock.zip' | sha256sum -c -
+      - name: Run 30 frames on WebGL 2 with the synthetic scene
+        timeout-minutes: 3
+        run: |
+          mkdir check
+          cp browser-output/openblack.{js,wasm} check/
+          python3 - <<'PY'
+          import base64,json,zipfile,pathlib
+          with zipfile.ZipFile('mock.zip') as f:
+              data = {n[5:]:base64.b64encode(f.read(n)).decode() for n in f.namelist() if n.startswith('mock/') and not n.endswith(('/','.gltf','.py','/Info'))}
+          pathlib.Path('check/fixture.json').write_text(json.dumps(data))
+          PY
+          cd check
+          cat > index.html <<'HTML'
+          <!doctype html><meta charset=utf-8><canvas id=canvas width=800 height=450></canvas><script>
+          const lines=[]; let finished=false;
+          function done(ok,msg,image='') {
+            if(finished)return;
+            finished=true;
+            fetch('/result',{method:'POST',body:JSON.stringify({ok,msg,image,lines:lines.slice(-45)})});
+          }
+          window.onerror=(message,url,line,col,error)=>done(false,message+' '+error?.stack);
+          window.onunhandledrejection=e=>done(false,String(e.reason)+' '+e.reason?.stack);
+          window.alert=s=>done(false,s);
+          var Module={canvas:document.querySelector('canvas'),noInitialRun:true,
+            print:x=>lines.push(x),printErr:x=>lines.push(x),onAbort:x=>done(false,String(x)),
+            onStopped:()=>done(false,'Exited before frame 30'),
+            async onRuntimeInitialized(){
+              const data=await (await fetch('fixture.json')).json();
+              for(const [name,value] of Object.entries(data)) {
+                const path='/game/'+name;
+                Module.FS.mkdirTree(path.slice(0,path.lastIndexOf('/')));
+                Module.FS.writeFile(path,Uint8Array.from(atob(value),x=>x.charCodeAt(0)));
+              }
+              const result=Module.callMain(['-g','/game','-b','OpenGLES','-W','800','-H','450','-L','all=info']);
+              if(result)done(false,'main exited with '+result);
+            },
+            onFrame(n){
+              lines.push('Frame '+n);
+              if(n!==30)return;
+              const canvas=Module.canvas, gl=canvas.getContext('webgl2');
+              const buf=new Uint8Array(canvas.width*canvas.height*4);
+              gl.readPixels(0,0,canvas.width,canvas.height,gl.RGBA,gl.UNSIGNED_BYTE,buf);
+              const colors=new Set(new Uint32Array(buf.buffer));
+              done(colors.size>1 && !gl.isContextLost(),'Frame 30, distinct pixel colours '+colors.size,canvas.toDataURL());
+            }};
+          </script><script src=openblack.js></script>
+          HTML
+          python3 -u - <<'PY'
+          import base64,http.server,subprocess,time,json,pathlib,os
+          class Report(http.server.SimpleHTTPRequestHandler):
+              result=None
+              def do_POST(self):
+                  assert self.path=='/result'
+                  data=json.loads(self.rfile.read(int(self.headers['content-length'])))
+                  print(*data['lines'],data['msg'],sep='\n')
+                  if data['image']:
+                      pathlib.Path('frame.png').write_bytes(base64.b64decode(data['image'].split(',')[1]))
+                  self.send_response(204);self.end_headers();Report.result=data['ok']
+          with http.server.ThreadingHTTPServer(('127.0.0.1',0), Report) as httpd:
+              httpd.timeout=0.25
+              url='http://127.0.0.1:%s/'%httpd.server_port
+              browser=subprocess.Popen(['google-chrome','--headless=new','--use-gl=angle','--use-angle=swiftshader','--enable-unsafe-swiftshader','--disable-dev-shm-usage','--user-data-dir='+os.environ['RUNNER_TEMP']+'/webgl-test',url])
+              try:
+                  end=time.monotonic()+80
+                  while time.monotonic()<end and Report.result is None and browser.poll() is None: httpd.handle_request()
+                  assert Report.result is True, 'WebGL CI test did not pass'
+              finally: browser.terminate()
+          PY
+      - name: Keep the synthetic scene render for inspection
+        if: always() && hashFiles('check/frame.png') != ''
+        uses: actions/upload-artifact@v4
+        with:
+          name: synthetic-frame
+          path: check/frame.png
       - name: Upload diagnostics on failure
         if: failure()
         uses: actions/upload-artifact@v4
