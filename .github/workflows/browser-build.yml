@@ -94,6 +94,16 @@ jobs:
           edit('src/Game.cpp','camera.Update(deltaTime);','if (Locator::windowing::has_value()) camera.Update(deltaTime);')
           edit('src/Game.cpp','if (Locator::debugGui::value().Loop())','if (Locator::windowing::has_value() && Locator::debugGui::value().Loop())')
           edit('src/Game.cpp','Locator::debugGui::value().Draw();','if (Locator::windowing::has_value()) Locator::debugGui::value().Draw();')
+          # An incomplete or synthetic installation can have a script reference
+          # a missing optional model. Never index the EnTT cache with a missing ID.
+          data = renderer.read_text()
+          lookup = 'auto mesh = meshManager.Handle(meshId);'
+          assert data.count(lookup) == 3
+          renderer.write_text(data.replace(lookup, 'if (!meshManager.Contains(meshId)) { continue; }\n\t\t\t\t' + lookup))
+          edit('src/ECS/Systems/Implementations/RenderingSystem.cpp', 'auto l3dMesh = entt::locator<resources::ResourcesInterface>::value().GetMeshes().Handle(mesh.id);', 'const auto& meshes = entt::locator<resources::ResourcesInterface>::value().GetMeshes();\n\t\t\t    if (!meshes.Contains(mesh.id)) { ++offset.first->second; return; }\n\t\t\t    auto l3dMesh = meshes.Handle(mesh.id);')
+          # Keep the optional desktop animation test and debug axes off by default.
+          edit('src/EngineConfig.h','bool drawTestModel {true};','bool drawTestModel {false};')
+          edit('src/EngineConfig.h','bool drawDebugCross {true};','bool drawDebugCross {false};')
           PY
       - uses: actions/cache/restore@v4
         id: deps
@@ -180,7 +190,7 @@ jobs:
           window.onunhandledrejection=e=>done(false,String(e.reason)+' '+e.reason?.stack);
           window.alert=s=>done(false,s);
           var Module={canvas:document.querySelector('canvas'),noInitialRun:true,
-            print:x=>lines.push(x),printErr:x=>lines.push(x),onAbort:x=>done(false,String(x)),
+            print:x=>{lines.push(x);if(/layer|critical|error/i.test(x))fetch('/progress',{method:'POST',body:x});},printErr:x=>lines.push(x),onAbort:x=>done(false,String(x)),
             onStopped:()=>done(false,'Exited before frame 30'),
             async onRuntimeInitialized(){
               const data=await (await fetch('fixture.json')).json();
@@ -208,6 +218,8 @@ jobs:
           class Report(http.server.SimpleHTTPRequestHandler):
               result=None
               def do_POST(self):
+                  if self.path=='/progress':
+                      print(self.rfile.read(int(self.headers['content-length'])).decode()[:250]);self.send_response(204);self.end_headers();return
                   assert self.path=='/result'
                   data=json.loads(self.rfile.read(int(self.headers['content-length'])))
                   print(*data['lines'],data['msg'],sep='\n')
