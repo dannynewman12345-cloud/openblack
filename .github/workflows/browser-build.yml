@@ -44,7 +44,7 @@ jobs:
           p = Path('src/CMakeLists.txt')
           src = p.read_text()
           old = '-s USE_SDL=2 -s FULL_ES3=1 -s GL_ASSERTIONS=1 -s USE_WEBGL2=1 -s TOTAL_MEMORY=128MB -fexceptions --emrun'
-          new = '-sUSE_SDL=2 -sCASE_INSENSITIVE_FS=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -sSTACK_SIZE=4194304 -sINITIAL_MEMORY=134217728 -sALLOW_MEMORY_GROWTH=1 -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=FS,callMain -sINVOKE_RUN=0 -fexceptions'
+          new = '-sUSE_SDL=2 -sCASE_INSENSITIVE_FS=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -sSTACK_SIZE=4194304 -sINITIAL_MEMORY=134217728 -sALLOW_MEMORY_GROWTH=1 -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=FS,callMain -sINVOKE_RUN=0 --profiling-funcs -fexceptions'
           assert old in src, 'Expected 0.1.0 link flag block not found'
           p.write_text(src.replace(old, new))
           def edit(path, old, new):
@@ -71,6 +71,29 @@ jobs:
           edit('src/EngineConfig.h', 'bool running {false};', 'bool running {true};')
           edit('src/Windowing/Sdl2WindowingSystem.cpp','SDL_WINDOW_RESIZABLE | SDL_WINDOW_ALLOW_HIGHDPI | extraFlags','SDL_WINDOW_RESIZABLE | extraFlags')
           edit('src/Game.cpp', 'auto soundName = std::filesystem::path(audioHeaders[0].name.data());', 'if (audioHeaders.empty()) return;\n\t\t    auto soundName = std::filesystem::path(audioHeaders[0].name.data());')
+          # bgfx 1.128 masks this WebGL 2 core feature on Emscripten. Reconcile
+          # its mutable capability table with the actual current context, before
+          # texture validation. Keep the nine-layer minimum and Noop checks.
+          renderer = Path('src/Graphics/Renderer.cpp')
+          renderer.write_text('#include <emscripten/emscripten.h>\n' + renderer.read_text())
+          edit(str(renderer), 'if ((caps->supported & BGFX_CAPS_TEXTURE_2D_ARRAY) == 0 || caps->limits.maxTextureLayers < 9)', '''if (rendererType == bgfx::RendererType::OpenGLES)
+              {
+                  const int layers = EM_ASM_INT({
+                      const gl = Module['canvas'].getContext('webgl2');
+                      return gl && gl.texImage3D ? gl.getParameter(gl.MAX_ARRAY_TEXTURE_LAYERS) : 0;
+                  });
+                  SPDLOG_LOGGER_INFO(spdlog::get("graphics"), "WebGL 2 array texture layers: {}", layers);
+                  if (layers < 9) return nullptr;
+                  auto* webCaps = const_cast<bgfx::Caps*>(caps);
+                  webCaps->limits.maxTextureLayers = static_cast<uint16_t>(layers > 65535 ? 65535 : layers);
+                  webCaps->supported |= BGFX_CAPS_TEXTURE_2D_ARRAY;
+              }
+              if ((caps->supported & BGFX_CAPS_TEXTURE_2D_ARRAY) == 0 || caps->limits.maxTextureLayers < 9)''')
+          # SDL window input and ImGui's SDL backend are absent in Noop mode.
+          edit('src/Game.cpp','camera.HandleActions(deltaTime);','if (Locator::windowing::has_value()) camera.HandleActions(deltaTime);')
+          edit('src/Game.cpp','camera.Update(deltaTime);','if (Locator::windowing::has_value()) camera.Update(deltaTime);')
+          edit('src/Game.cpp','if (Locator::debugGui::value().Loop())','if (Locator::windowing::has_value() && Locator::debugGui::value().Loop())')
+          edit('src/Game.cpp','Locator::debugGui::value().Draw();','if (Locator::windowing::has_value()) Locator::debugGui::value().Draw();')
           PY
       - uses: actions/cache/restore@v4
         id: deps
