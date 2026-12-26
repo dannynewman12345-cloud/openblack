@@ -28,11 +28,11 @@ jobs:
           git clone --depth 1 --branch 3.1.64 https://github.com/emscripten-core/emsdk.git "$RUNNER_TEMP/emsdk"
           "$RUNNER_TEMP/emsdk/emsdk" install 3.1.64
           "$RUNNER_TEMP/emsdk/emsdk" activate 3.1.64
-      - name: Apply experimental pthread and WebGL build flags
+      - name: Use WebGL 2 and browser audio
         shell: bash
         run: |
           set -euo pipefail
-          # Upstream issue #638: libraries and final program must agree on pthreads.
+          # Retain the cached triplet. Its bgfx is single-threaded. Avoid the threaded OpenAL Soft archive.
           mkdir -p browser-triplets
           triplet=$(find vcpkg/triplets -name wasm32-emscripten.cmake -print -quit)
           test -n "$triplet"
@@ -43,7 +43,7 @@ jobs:
           p = Path('src/CMakeLists.txt')
           src = p.read_text()
           old = '-s USE_SDL=2 -s FULL_ES3=1 -s GL_ASSERTIONS=1 -s USE_WEBGL2=1 -s TOTAL_MEMORY=128MB -fexceptions --emrun'
-          new = '-pthread -sPTHREAD_POOL_SIZE=4 -sUSE_SDL=2 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -sSTACK_SIZE=4194304 -sINITIAL_MEMORY=268435456 -sALLOW_MEMORY_GROWTH=1 -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=FS,callMain -sINVOKE_RUN=0 -fexceptions'
+          new = '-sUSE_SDL=2 -sCASE_INSENSITIVE_FS=1 -sMIN_WEBGL_VERSION=2 -sMAX_WEBGL_VERSION=2 -sFULL_ES3=1 -sSTACK_SIZE=4194304 -sINITIAL_MEMORY=134217728 -sALLOW_MEMORY_GROWTH=1 -sFORCE_FILESYSTEM=1 -sEXPORTED_RUNTIME_METHODS=FS,callMain -sINVOKE_RUN=0 -fexceptions'
           assert old in src, 'Expected 0.1.0 link flag block not found'
           p.write_text(src.replace(old, new))
           def edit(path, old, new):
@@ -57,11 +57,15 @@ jobs:
           edit('src/main.cpp', 'auto game = std::make_unique<openblack::Game>', 'static auto game = std::make_unique<openblack::Game>')
           edit('src/Game.cpp', '#include "Game.h"', '#include "Game.h"\n#include <emscripten/emscripten.h>')
           edit('src/Game.cpp', 'while (Update())\n\t{', '''static auto frame = [this, &config, &profiler, lastTime] {
-                  if (!Update()) { emscripten_cancel_main_loop(); return; }''')
+                  if (!Update()) { emscripten_cancel_main_loop(); EM_ASM({ if (Module['onStopped']) Module['onStopped'](); }); return; }''')
           edit('src/Game.cpp', '_frameCount++;\n\t}\n\n\treturn true;', '''_frameCount++;
+              if (_frameCount == 1 || _frameCount == 30) EM_ASM({ if (Module['onFrame']) Module['onFrame']($0); }, int(_frameCount));
               };
               emscripten_set_main_loop([] { frame(); }, 0, 0);
               return true;''')
+          edit('src/CMakeLists.txt', '          OpenAL::OpenAL', '          -lopenal')
+          edit('src/CMakeLists.txt', 'target_sources(\n  openblack_lib', 'target_include_directories(openblack_lib PRIVATE $<TARGET_PROPERTY:OpenAL::OpenAL,INTERFACE_INCLUDE_DIRECTORIES>)\ntarget_sources(\n  openblack_lib')
+          edit('src/Audio/AudioPlayer.cpp', '\tSetupLogging();', '\t// Browser audio does not support OpenAL Soft logging.')
           PY
       - uses: actions/cache/restore@v4
         id: deps
@@ -75,7 +79,7 @@ jobs:
           export EMSDK="$RUNNER_TEMP/emsdk/upstream/emscripten"
           unset VCPKG_ROOT
           ./vcpkg/bootstrap-vcpkg.sh -disableMetrics
-          cmake --preset emscripten-vcpkg -DVCPKG_OVERLAY_TRIPLETS="$PWD/browser-triplets" -DCMAKE_C_FLAGS=-pthread -DCMAKE_CXX_FLAGS="-pthread -fexceptions" -DOPENBLACK_WARNINGS_AS_ERRORS=OFF
+          cmake --preset emscripten-vcpkg -DVCPKG_OVERLAY_TRIPLETS="$PWD/browser-triplets" -DCMAKE_CXX_FLAGS=-fexceptions -DOPENBLACK_WARNINGS_AS_ERRORS=OFF
       - uses: actions/cache/save@v4
         if: steps.deps.outputs.cache-hit != 'true'
         with:
@@ -97,7 +101,12 @@ jobs:
           dir=$(dirname "$output")
           test -s "$dir/openblack.wasm"
           test -s "$dir/openblack.js"
+          node -e "new WebAssembly.Module(require('fs').readFileSync(process.argv[1]))" "$dir/openblack.wasm"
           mkdir -p browser-output browser-source
+          git archive --format=tar.gz -o browser-source/openblack-0.1.0.tar.gz HEAD
+          git submodule status --recursive > browser-source/submodules.txt
+          find cmake-build-presets vcpkg_installed -path '*/wasm32-emscripten/share/*/copyright' -type f -print0 2>/dev/null > "$RUNNER_TEMP/notices" || true
+          tar --null -T "$RUNNER_TEMP/notices" -czf browser-source/dependency-notices.tar.gz
           cp -a "$dir/." browser-output/
           cp -a license browser-output/LICENSE
           git diff > browser-source/browser-build.patch
